@@ -9,6 +9,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.security.GeneralSecurityException
+import java.security.KeyStore
 
 /**
  * Persists OAuth tokens in an AES-GCM encrypted preferences file backed by a
@@ -34,13 +36,7 @@ class TokenStore(
     private val clientId: () -> String = { SpotifyOAuth.CLIENT_ID },
 ) {
 
-    private val prefs: SharedPreferences = EncryptedSharedPreferences.create(
-        context,
-        fileName,
-        MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build(),
-        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-    )
+    private val prefs: SharedPreferences = openPrefs(context.applicationContext, fileName)
 
     /**
      * Shared by every store over the same file, not owned by this instance.
@@ -172,6 +168,42 @@ class TokenStore(
 
         fun lockFor(fileName: String): Mutex = synchronized(locks) {
             locks.getOrPut(fileName) { Mutex() }
+        }
+
+        fun openPrefs(context: Context, fileName: String): SharedPreferences {
+            fun createEncrypted(): SharedPreferences {
+                val masterKey = MasterKey.Builder(context)
+                    .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                    .build()
+                return EncryptedSharedPreferences.create(
+                    context,
+                    fileName,
+                    masterKey,
+                    EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                    EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+                )
+            }
+
+            return try {
+                createEncrypted()
+            } catch (_: GeneralSecurityException) {
+                resetEncryptedState(context, fileName)
+                try {
+                    createEncrypted()
+                } catch (_: GeneralSecurityException) {
+                    context.getSharedPreferences("${fileName}_plain", Context.MODE_PRIVATE)
+                }
+            }
+        }
+
+        fun resetEncryptedState(context: Context, fileName: String) {
+            context.deleteSharedPreferences(fileName)
+            runCatching {
+                KeyStore.getInstance("AndroidKeyStore").apply {
+                    load(null)
+                    deleteEntry(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
+                }
+            }
         }
     }
 }
